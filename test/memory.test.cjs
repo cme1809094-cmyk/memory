@@ -9,6 +9,7 @@ const { StdioClientTransport } = require('@modelcontextprotocol/sdk/client/stdio
 const storage = require('../src/store.cjs');
 const { createRecognizer } = require('../src/ocr.cjs');
 const { captureFiles } = require('../src/file-capture.cjs');
+const { createHybridSearch } = require('../src/hybrid-search.cjs');
 
 const screenshot = path.join(__dirname, 'terminal.png');
 
@@ -88,7 +89,7 @@ test('file capture migrates old libraries and preserves originals through backup
   const { run, directory, config, configFile, library } = fixture(t);
   const oldEntry = run('create', { title: 'Legacy entry' });
   const database = new DatabaseSync(path.join(library, 'memory.sqlite'));
-  database.exec('DROP TABLE files; PRAGMA user_version=1;');
+  database.exec('DROP TABLE embeddings; DROP TABLE files; PRAGMA user_version=1;');
   database.close();
   fs.rmdirSync(path.join(library, 'files'));
   storage.validateLibrary(library);
@@ -123,6 +124,31 @@ test('file capture migrates old libraries and preserves originals through backup
   assert.deepEqual(fs.readdirSync(path.join(library, 'files')), []);
 });
 
+test('hybrid retrieval preserves exact ranking, paging, privacy and edit invalidation', async (t) => {
+  const { run, configFile } = fixture(t);
+  const query = '如何把新版推到生产环境？';
+  const release = run('create', { title: '发布手册', body: '构建产物先上传到预发布环境，执行冒烟验证，成功后分批上线。' });
+  run('create', { title: '旅行安排', body: '明天乘高铁前往苏州，晚上预订酒店。' });
+  const exact = run('create', { title: query, body: '查看已有上线记录。' });
+  const search = createHybridSearch(configFile, { agent: true });
+  assert.deepEqual((await search.search({ query, mode: 'exact' })).value.items.map((item) => item.id), [exact.id]);
+  const first = (await search.search({ query, limit: 1 })).value;
+  assert.equal(first.items[0].id, exact.id);
+  assert.equal(first.more, true);
+  const second = (await search.search({ query, limit: 1, offset: 1 })).value;
+  assert.equal(second.items[0].id, release.id);
+  assert.equal(second.items[0].match, 'semantic');
+
+  const privateRelease = run('edit', { id: release.id, revision: release.revision, localOnly: true });
+  assert.ok(!(await search.search({ query })).value.items.some((item) => item.id === release.id));
+  const desktop = createHybridSearch(configFile);
+  assert.ok((await desktop.search({ query })).value.items.some((item) => item.id === release.id));
+  run('edit', {
+    id: release.id, revision: privateRelease.revision, title: '周末采购', body: '购买牛奶和苹果。', localOnly: false
+  });
+  assert.ok(!(await search.search({ query })).value.items.some((item) => item.id === release.id));
+});
+
 test('MCP stdio exposes CRUD and original image while respecting revision and scope', async (t) => {
   const { run, configFile, config, directory } = fixture(t);
   const executable = process.env.MEMORY_TEST_EXECUTABLE || process.execPath;
@@ -149,7 +175,7 @@ test('MCP stdio exposes CRUD and original image while respecting revision and sc
   assert.deepEqual(Object.keys(fileEntry.files[0]).sort(), ['id', 'name', 'size', 'summary']);
   assert.match(fileEntry.files[0].summary, /^Summary sentence/);
   assert.ok(fileEntry.files[0].summary.length <= 260);
-  assert.equal((await call('search', { query: 'Unindexed trailing contents' })).structuredContent.items.length, 0);
+  assert.equal((await call('search', { query: 'Unindexed trailing contents', mode: 'exact' })).structuredContent.items.length, 0);
   assert.equal((await call('image', { id: fileEntry.files[0].id, scope: result.scope })).isError, true);
   const note = (await call('create', {
     title: '0x80070005 resolution', body: 'Check folder permissions', sources: [capture.id], scope: entry.scope
@@ -161,6 +187,10 @@ test('MCP stdio exposes CRUD and original image while respecting revision and sc
   assert.equal((await call('delete', { id: note.id, scope: note.scope, revision: updated.revision })).isError, undefined);
   assert.equal((await call('search', { query: '0x80070005' })).structuredContent.items.length, 0);
   assert.equal(run('list', { view: 'trash' }).items[0].id, note.id);
+  const handbook = run('create', { title: 'Database recovery manual',
+    body: 'Emergency database recovery: restore the latest backup and replay the write-ahead log.' });
+  const semantic = (await call('search', { query: 'How can I recover a crashed database?', limit: 10 })).structuredContent;
+  assert.ok(semantic.items.some((item) => item.id === handbook.id && item.match === 'semantic'));
 });
 
 test('offline OCR reads mixed Simplified Chinese and English screenshot', async (t) => {

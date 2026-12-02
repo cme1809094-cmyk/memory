@@ -2,9 +2,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
+const { model, dimensions } = require('./embedding.cjs');
 
 const maxImage = 25 * 1024 * 1024;
-const schemaVersion = 2;
+const schemaVersion = 3;
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const jpeg = Buffer.from([255, 216, 255]);
 const id = () => crypto.randomUUID();
@@ -90,7 +91,22 @@ function open(directory, { create = false, migrate = true } = {}) {
       });
       version = db.prepare('PRAGMA user_version').get().user_version;
     }
-    if (version !== schemaVersion && (migrate || version !== 1)) fail('知识库版本不受支持。');
+    if (version === 2 && migrate) {
+      transaction(db, () => {
+        if (db.prepare('PRAGMA user_version').get().user_version !== 2) return;
+        db.exec(`
+          CREATE TABLE embeddings (
+            entry TEXT PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+            model TEXT NOT NULL, vectors BLOB NOT NULL
+          );
+          PRAGMA user_version=3;
+        `);
+      });
+      version = db.prepare('PRAGMA user_version').get().user_version;
+    }
+    if (migrate ? version !== schemaVersion : version < 1 || version > schemaVersion) {
+      fail('知识库版本不受支持。');
+    }
     return db;
   } catch (error) {
     db.close();
@@ -126,7 +142,7 @@ function assets(db) {
   const groups = [{ folder: 'images', pathFor: imagePath,
     keys: db.prepare('SELECT DISTINCT hash AS key FROM images').all(),
     owns: (name) => /^[a-f\d]{64}(?:\.[a-f\d-]{36})?$/.test(name) }];
-  if (db.prepare('PRAGMA user_version').get().user_version === schemaVersion) {
+  if (db.prepare('PRAGMA user_version').get().user_version >= 2) {
     groups.push({ folder: 'files', pathFor: filePath,
       keys: db.prepare('SELECT id AS key,size FROM files').all(), owns: isFileId });
   }
@@ -170,20 +186,22 @@ function details(db, row, agent) {
   };
 }
 
+function indexText(db, row) {
+  return [row.title, row.body, JSON.parse(row.tags).join(' '),
+    ...imagesFor(db, row.id).map((image) => image.ocr),
+    ...filesFor(db, row.id).map((file) => [file.name, file.summary].join('\n'))].join('\n');
+}
+
 function reindex(db, entry) {
-  const row = find(db, entry);
-  const value = normalize([row.title, row.body, JSON.parse(row.tags).join(' '),
-    ...imagesFor(db, entry).map((image) => image.ocr),
-    ...filesFor(db, entry).map((file) => [file.name, file.summary].join('\n'))].join('\n'));
+  const value = normalize(indexText(db, find(db, entry)));
+  db.prepare('DELETE FROM embeddings WHERE entry=?').run(entry);
+  if (db.prepare('SELECT value FROM search_text WHERE entry=?').get(entry)?.value === value) return;
   db.prepare('INSERT OR REPLACE INTO search_text VALUES (?,?)').run(entry, value);
   db.prepare('DELETE FROM search_fts WHERE entry=?').run(entry);
   db.prepare('INSERT INTO search_fts VALUES (?,?)').run(entry, value);
 }
 
-function list(db, input, agent) {
-  const { view = 'all', query = '', offset = 0, tag = '' } = input;
-  const limit = Math.max(1, Math.min(input.limit ?? 100, 200));
-  const terms = normalize(query).replaceAll('\0', '').trim().split(/\s+/).filter(Boolean).slice(0, 12);
+function entryFilter({ view = 'all', tag = '' }, agent) {
   const where = [view === 'trash' && !agent ? 'e.deleted IS NOT NULL' : 'e.deleted IS NULL'];
   const values = [];
   if (agent) where.push('e.local_only=0');
@@ -198,6 +216,13 @@ function list(db, input, agent) {
     where.push('EXISTS (SELECT 1 FROM json_each(e.tags) WHERE value=?)');
     values.push(tag);
   }
+  return { where, values };
+}
+
+function keywordFilter(query = '') {
+  const terms = normalize(query).replaceAll('\0', '').trim().split(/\s+/).filter(Boolean).slice(0, 12);
+  const where = [];
+  const values = [];
   for (const term of terms) {
     if ([...term].length >= 3) {
       where.push('e.id IN (SELECT entry FROM search_fts WHERE search_fts MATCH ?)');
@@ -205,6 +230,20 @@ function list(db, input, agent) {
     }
     where.push("instr(s.value,?)>0");
     values.push(term);
+  }
+  return { where, values, terms };
+}
+
+function list(db, input, agent) {
+  const { view = 'all', offset = 0, ids } = input;
+  const limit = Math.max(1, Math.min(input.limit ?? 100, 200));
+  const filter = entryFilter(input, agent);
+  const keywords = keywordFilter(input.query);
+  const where = [...filter.where, ...keywords.where];
+  const values = [...filter.values, ...keywords.values];
+  if (ids?.length) {
+    where.push('e.id IN (' + ids.map(() => '?').join(',') + ')');
+    values.push(...ids);
   }
   const results = db.prepare(`
     SELECT e.*, (SELECT count(*) FROM images WHERE entry=e.id AND visible=1) AS image_count,
@@ -219,12 +258,83 @@ function list(db, input, agent) {
     items: results.slice(0, limit).map((row) => {
       const { body, ...item } = entryView(row);
       const text = [body, row.ocr, row.file_text].filter(Boolean).join('\n').replace(/\s+/g, ' ').trim();
-      let at = terms.map((term) => normalize(text).indexOf(term)).find((index) => index >= 0) ?? 0;
+      let at = keywords.terms.map((term) => normalize(text).indexOf(term)).find((index) => index >= 0) ?? 0;
       at = Math.max(0, at - 28);
       const excerpt = (at ? '…' : '') + text.slice(at, at + 166) + (at + 166 < text.length ? '…' : '');
       return { ...item, excerpt, imageCount: row.image_count, fileCount: row.file_count };
     })
   };
+}
+
+function pendingEmbeddings(db, input, agent) {
+  const { where, values } = entryFilter(input, agent);
+  return db.prepare(`
+    SELECT e.id,e.title,e.body,e.tags FROM entries e JOIN search_text s ON s.entry=e.id
+    LEFT JOIN embeddings x ON x.entry=e.id AND x.model=?
+    WHERE ${where.join(' AND ')} AND length(trim(s.value, char(10) || char(13) || ' '))>0 AND x.entry IS NULL
+    ORDER BY e.updated DESC, e.rowid DESC LIMIT ?
+  `).all(model, ...values, input.batchSize).map((row) => ({ id: row.id, text: indexText(db, row) }));
+}
+
+function saveEmbedding(db, input, agent) {
+  const vectorBytes = dimensions * Float32Array.BYTES_PER_ELEMENT;
+  if (!(input.vectors instanceof Uint8Array) || input.vectors.length % vectorBytes !== 0) {
+    fail('向量尺寸无效。');
+  }
+  const row = db.prepare('SELECT * FROM entries WHERE id=?').get(input.id);
+  if (!row || row.deleted || (agent && row.local_only) || indexText(db, row) !== input.text) return 0;
+  return db.prepare(`
+    INSERT INTO embeddings (entry,model,vectors) VALUES (?,?,?)
+    ON CONFLICT(entry) DO UPDATE SET model=excluded.model,vectors=excluded.vectors
+  `).run(row.id, model, input.vectors).changes;
+}
+
+function relatedEntries(db, input, agent) {
+  const { where, values } = entryFilter(input, agent);
+  const keywords = keywordFilter(input.query);
+  // Exact matches form the first pages. Subtract them before applying the semantic offset.
+  const lexicalCount = input.offset ? db.prepare(`
+    SELECT count(*) AS count FROM entries e JOIN search_text s ON s.entry=e.id
+    WHERE ${[...where, ...keywords.where].join(' AND ')}
+  `).get(...values, ...keywords.values).count : 0;
+  if (keywords.where.length) where.push('NOT (' + keywords.where.join(' AND ') + ')');
+  const candidates = db.prepare(`
+    SELECT e.id, x.vectors FROM entries e JOIN search_text s ON s.entry=e.id
+    JOIN embeddings x ON x.entry=e.id AND x.model=? WHERE ${where.join(' AND ')}
+  `).iterate(model, ...values, ...keywords.values);
+  const ranked = [];
+  for (const row of candidates) {
+    if (!row.vectors.length || row.vectors.length % (dimensions * Float32Array.BYTES_PER_ELEMENT) !== 0) continue;
+    const vectors = new Float32Array(row.vectors.buffer, row.vectors.byteOffset,
+      row.vectors.length / Float32Array.BYTES_PER_ELEMENT);
+    let best = -1;
+    for (let start = 0; start < vectors.length; start += dimensions) {
+      let score = 0;
+      for (let i = 0; i < dimensions; i++) score += input.vector[i] * vectors[start + i];
+      best = Math.max(best, score);
+    }
+    if (best >= 0.5) ranked.push({ id: row.id, score: best });
+  }
+  ranked.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  const start = Math.max(0, (input.offset || 0) - lexicalCount);
+  const ids = ranked.slice(start, start + input.limit).map((row) => row.id);
+  if (!ids.length) return { items: [], more: false };
+  const result = list(db, { view: input.view, tag: input.tag, ids, limit: ids.length }, agent);
+  const entries = new Map(result.items.map((item) => [item.id, item]));
+  return { items: ids.map((id) => ({ ...entries.get(id), match: 'semantic' })),
+    more: ranked.length > start + input.limit };
+}
+
+function hybridPage(db, input, agent) {
+  const exact = list(db, input, agent);
+  const remaining = input.limit - exact.items.length;
+  if (exact.more) return exact;
+  if (remaining === 0) {
+    const next = relatedEntries(db, { ...input, offset: (input.offset || 0) + input.limit, limit: 1 }, agent);
+    return { ...exact, more: next.items.length > 0 };
+  }
+  const related = relatedEntries(db, { ...input, limit: remaining }, agent);
+  return { items: [...exact.items, ...related.items], more: related.more };
 }
 
 function snapshot(db, row) {
@@ -335,10 +445,13 @@ function edit(db, directory, input, agent) {
 }
 
 const writeOperations = new Set(['create', 'edit', 'delete', 'restore', 'detach', 'restoreRevision',
-  'purge', 'retryOcr', 'completeOcr']);
+  'purge', 'retryOcr', 'completeOcr', 'saveEmbedding']);
 
 function operate(db, directory, operation, input, agent, files) {
   if (operation === 'list') return list(db, input, agent);
+  if (operation === 'pendingEmbeddings') return pendingEmbeddings(db, input, agent);
+  if (operation === 'saveEmbedding') return saveEmbedding(db, input, agent);
+  if (operation === 'hybridPage') return hybridPage(db, input, agent);
   if (operation === 'get') return details(db, find(db, input.id, agent), agent);
   if (operation === 'tags') {
     return db.prepare(`
@@ -458,7 +571,8 @@ function initialize(configFile, directory) {
 function validateLibrary(directory) {
   const db = new DatabaseSync(path.join(directory, 'memory.sqlite'), { readOnly: true });
   try {
-    if (![1, schemaVersion].includes(db.prepare('PRAGMA user_version').get().user_version) ||
+    const version = db.prepare('PRAGMA user_version').get().user_version;
+    if (version < 1 || version > schemaVersion ||
         db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') fail('知识库文件无效。');
     for (const { folder, keys, pathFor } of assets(db)) {
       if (!fs.statSync(path.join(directory, folder)).isDirectory()) fail('知识库附件目录无效。');

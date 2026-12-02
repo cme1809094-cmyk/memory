@@ -125,16 +125,18 @@ function renderMainbar() {
 function entryRow(item, search = false) {
   const selected = !search && item.id === state.selected;
   const tags = item.tags.slice(0, 2).join(' · ');
+  const excerpt = item.excerpt?.replace(/^#{1,6}\s+/, '');
   return `<button type="button" class="entry ${selected ? 'active' : ''}" data-action="${search ? 'result' : 'entry'}"
       data-id="${e(item.id)}" ${!search ? `aria-pressed="${state.multi ? state.checked.has(item.id) : selected}"` : ''}>
     ${state.multi && !search ? `<span class="entry-check">${icon(state.checked.has(item.id) ? 'check' : 'square-pen')}</span>` : ''}
     <span class="entry-type">${icon(typeOf(item))}</span>
     <span class="entry-content">
       <span class="entry-top"><span class="entry-title">${e(nameOf(item))}</span><time datetime="${e(item.updated)}">${e(shortDate(item.updated))}</time></span>
-      <span class="entry-excerpt">${e(item.excerpt || (item.imageCount ? '图片附件' : ''))}</span>
+      <span class="entry-excerpt">${e(excerpt || (item.imageCount ? '图片附件' : ''))}</span>
       <span class="entry-labels">
         ${item.imageCount ? `<span class="label">${icon('image')}${item.imageCount} 张图片</span>` : ''}
         ${item.fileCount ? `<span class="label">${icon('paperclip')}${item.fileCount} 个文件</span>` : ''}
+        ${item.match === 'semantic' ? '<span class="label semantic-label">语义匹配</span>' : ''}
         ${item.localOnly ? `<span class="label">${icon('lock-keyhole')} 仅本机</span>` : ''}
         ${tags ? `<span class="label">${icon('hash')}${e(tags)}</span>` : ''}
       </span>
@@ -168,19 +170,71 @@ function renderList() {
   if (focusId) $('.entry[data-id="' + CSS.escape(focusId) + '"]', listing)?.focus({ preventScroll: true });
 }
 
+const inline = (line) => e(line).replace(/`([^`]+)`/g, '<code>$1</code>')
+  .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+
+function tableCells(line = '') {
+  const cells = [];
+  let text = '';
+  const row = line.trim();
+  for (let i = 0; i < row.length; i++) {
+    const character = row[i];
+    if (character === '\\' && row[i + 1] === '|') {
+      text += '|';
+      i++;
+    } else if (character === '|') {
+      if (i !== 0) cells.push(text.trim());
+      text = '';
+    } else text += character;
+  }
+  if (!cells.length && !row.startsWith('|')) return null;
+  if (!row.endsWith('|') || text) cells.push(text.trim());
+  return cells.length ? cells : null;
+}
+
+function renderTextBlock(block) {
+  const lines = block.split('\n');
+  const output = [];
+  let pending = [];
+  const flush = () => {
+    const paragraphs = pending.join('\n').split(/\n\n+/).flatMap((paragraph) =>
+      paragraph.split(/^(#{1,4} .+)$/m).filter((part) => part.trim()));
+    for (const part of paragraphs) {
+      output.push(/^#{1,4} /.test(part) ? '<h3>' + inline(part.replace(/^#+ /, '')) + '</h3>'
+        : '<p>' + inline(part.trim()) + '</p>');
+    }
+    pending = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const headers = tableCells(lines[i]);
+    const delimiters = headers && tableCells(lines[i + 1]);
+    if (!delimiters || delimiters.length !== headers.length || !delimiters.every((cell) => /^:?-{3,}:?$/.test(cell))) {
+      pending.push(lines[i]);
+      continue;
+    }
+    flush();
+    const alignments = delimiters.map((cell) => cell.endsWith(':') ? cell.startsWith(':') ? 'center' : 'end' : 'start');
+    const header = headers.map((cell, index) =>
+      '<th scope="col" data-align="' + alignments[index] + '">' + inline(cell) + '</th>').join('');
+    const rows = [];
+    i += 2;
+    for (let cells = tableCells(lines[i]); cells; cells = tableCells(lines[++i])) {
+      rows.push('<tr>' + headers.map((_, index) =>
+        '<td data-align="' + alignments[index] + '">' + inline(cells[index] ?? '') + '</td>').join('') + '</tr>');
+    }
+    i--;
+    output.push('<div class="note-table" role="region" aria-label="表格" tabindex="0"><table><thead><tr>' +
+      header + '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>');
+  }
+  flush();
+  return output.join('');
+}
+
 function displayBody(value) {
   if (!value.trim()) return '';
-  const inline = (line) => e(line).replace(/`([^`]+)`/g, '<code>$1</code>').replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  const blocks = value.split(/^```[^\n]*\n([\s\S]*?)^```[ \t]*$/gm);
-  const content = blocks.map((block, index) => {
-    if (index % 2) return '<pre><code>' + e(block.trimEnd()) + '</code></pre>';
-    return block.split(/\n\n+/).flatMap((paragraph) => {
-      const sections = paragraph.split(/^(#{1,4} .+)$/m).filter((part) => part.trim());
-      return sections.map((part) => /^#{1,4} /.test(part)
-        ? '<h3>' + inline(part.replace(/^#+ /, '')) + '</h3>'
-        : '<p>' + inline(part.trim()) + '</p>');
-    }).join('');
-  }).join('');
+  const blocks = value.replace(/\r\n?/g, '\n').split(/^```[^\n]*\n([\s\S]*?)^```[ \t]*$/gm);
+  const content = blocks.map((block, index) => index % 2
+    ? '<pre><code>' + e(block.trimEnd()) + '</code></pre>' : renderTextBlock(block)).join('');
   return '<div class="doc-body">' + content + '</div>';
 }
 
@@ -501,13 +555,35 @@ async function showSearch() {
   const results = $('#search-results');
   let token = 0;
   let timer;
+  let relatedTimer;
+  const currentSearch = (current) => current === token && modal.open && results.isConnected;
+
+  function renderResults(items, status) {
+    const focus = results.contains(document.activeElement) ? document.activeElement.dataset.id : '';
+    results.innerHTML = items.map((item) => entryRow(item, true)).join('') ||
+      '<p class="list-empty" role="status">' + e(status) + '</p>';
+    if (focus) results.querySelector('.entry[data-id="' + CSS.escape(focus) + '"]')?.focus({ preventScroll: true });
+  }
+
   const update = async () => {
     const current = ++token;
+    const query = input.value.trim();
+    const filter = { view: 'all', query, limit: 15 };
     try {
-      const result = await request('list', { view: 'all', query: input.value, limit: 15 });
-      if (current !== token || !results.isConnected) return;
-      results.innerHTML = result.value.items.map((item) => entryRow(item, true)).join('') ||
-        '<p class="list-empty">没有找到匹配的条目。</p>';
+      const { value } = await request('list', filter);
+      if (!currentSearch(current)) return;
+      renderResults(value.items, query ? '正在查找相关条目…' : '知识库里还没有条目。');
+      if (!query || value.items.length >= filter.limit) return;
+      relatedTimer = setTimeout(async () => {
+        if (!currentSearch(current)) return;
+        try {
+          const result = await request('search', filter);
+          if (!currentSearch(current)) return;
+          renderResults(result.value.items, '没有找到匹配的条目。');
+        } catch {
+          if (currentSearch(current)) renderResults(value.items, '没有找到匹配的条目。');
+        }
+      }, 180);
     } catch (error) {
       results.textContent = error.message;
     }
@@ -515,10 +591,15 @@ async function showSearch() {
   input.addEventListener('input', () => {
     token++;
     clearTimeout(timer);
+    clearTimeout(relatedTimer);
     timer = setTimeout(() => void update(), 95);
   });
   const keys = new AbortController();
-  modal.addEventListener('close', () => keys.abort(), { once: true });
+  modal.addEventListener('close', () => {
+    keys.abort();
+    clearTimeout(timer);
+    clearTimeout(relatedTimer);
+  }, { once: true });
   modal.addEventListener('keydown', (event) => {
     if (!input.isConnected) return;
     const entries = [...results.querySelectorAll('.entry')];

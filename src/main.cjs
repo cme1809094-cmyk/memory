@@ -8,6 +8,7 @@ const { pathToFileURL } = require('node:url');
 const storage = require('./store.cjs');
 const { createRecognizer } = require('./ocr.cjs');
 const { clipboardFiles } = require('./file-capture.cjs');
+const { createHybridSearch } = require('./hybrid-search.cjs');
 
 const demo = !app.isPackaged && process.argv.includes('--demo');
 app.setName(demo ? 'Memory Demo' : 'Memory');
@@ -19,6 +20,7 @@ if (process.env.MEMORY_DEV_DATA && !app.isPackaged) {
   app.setPath("userData", dataPath);
 }
 const configFile = path.join(dataPath, 'settings.json');
+const search = createHybridSearch(configFile);
 const recognize = createRecognizer(path.join(dataPath, 'ocr-v1'));
 const icon = path.join(__dirname, 'ui', 'app.png');
 const pages = new Set(['index.html', 'app.js', 'icons.js', 'styles.css', 'app.png']);
@@ -265,6 +267,7 @@ ipcMain.handle('memory:request', async (event, operation, input = {}) => {
   }
   try {
     let result;
+    if (operation === 'search') return await search.search(input);
     if (storeOperations.has(operation)) {
       if (input.images) input.images = input.images.map((image) => Buffer.from(image, 'base64'));
       result = storage.run(configFile, operation, input);
@@ -366,6 +369,7 @@ else {
     if (!process.argv.includes('--background') || !tray) openWindow();
     setInterval(() => {
       void processOcr();
+      void search.warm();
       try {
         const { scope } = storage.readConfig(configFile);
         send({ type: 'refresh', scope });
